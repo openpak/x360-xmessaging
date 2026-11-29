@@ -18,6 +18,8 @@ EnvironmentFile=%h/openpak/deploy/x360-xmessaging/db.env
 EnvironmentFile=%h/openpak/deploy/x360-gateway-key.env
 # X360_XMESSAGING_INTERNAL_KEY, mode 0600, never committed.
 EnvironmentFile=%h/openpak/deploy/x360-xmessaging/internal.env
+# Optional: X360_XMESSAGING_ACCOUNT_CORE_URL / X360_XMESSAGING_ACCOUNT_CORE_TOKEN (for 0x505 block_sender), mode 0600, never committed.
+EnvironmentFile=-%h/openpak/deploy/x360-xmessaging/core.env
 EnvironmentFile=%h/openpak/deploy/x360-xuacs-internal.env
 Volume=%h/openpak/deploy/x360-xmessaging/state:/var/lib/x360-xmessaging:rw,Z
 ReadOnly=true

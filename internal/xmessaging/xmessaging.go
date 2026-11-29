@@ -7,6 +7,7 @@ import (
 	"context"
 	"crypto/subtle"
 	"encoding/binary"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -50,12 +51,18 @@ type IDs interface {
 	AccountByXUID(ctx context.Context, xuid uint64) (string, bool, error)
 }
 
+// Social is the account core's write block API (accountcore.Client).
+type Social interface {
+	Block(ctx context.Context, blocker, blocked string) error
+}
+
 // Handler serves Path. Wrap it with wire.Guard.
 type Handler struct {
-	Store *Store
-	IDs   IDs
-	Log   *slog.Logger
-	Now   func() time.Time
+	Store  *Store
+	IDs    IDs
+	Social Social // optional; nil logs and skips block-sender on 0x505
+	Log    *slog.Logger
+	Now    func() time.Time
 }
 
 func (h *Handler) log() *slog.Logger {
@@ -189,17 +196,33 @@ func (h *Handler) serve(ctx context.Context, body []byte, usersHeader string) ([
 		}
 		return append(append(hr(0), record(&m)[:0x34]...), m.Props...), nil
 	case typ == 0x10 && len(f) == 16: // 0x505 delete
-		ok, err := h.Store.Delete(le.Uint64(f), le.Uint32(f[8:]), now)
-		if err != nil {
-			return nil, err
-		}
+		ownerXUID := le.Uint64(f)
+		msgID := le.Uint32(f[8:])
+		block := le.Uint32(f[12:]) != 0
+		m, ok := h.Store.Get(ownerXUID, msgID, now)
 		if !ok {
 			return hr(hrNoMessage), nil
 		}
-		if le.Uint32(f[12:]) != 0 {
-			// ponytail: x360-common/accountcore has no write block API; blocking the sender
-			// from a deleted message is only logged until it does.
-			h.log().Info("block sender requested", "xuid", hex16(le.Uint64(f)), "id", le.Uint32(f[8:]))
+		if block && m.Sender != 0 && m.Sender != ownerXUID {
+			if h.Social == nil {
+				h.log().Warn("block sender skipped: account core not configured", "xuid", hex16(ownerXUID), "id", msgID)
+			} else {
+				senderAcct, found, err := h.IDs.AccountByXUID(ctx, m.Sender)
+				if err != nil {
+					return nil, deny(503, "account service unavailable")
+				}
+				ownerAcct := users[ownerXUID]
+				if found && senderAcct != "" && senderAcct != ownerAcct {
+					if err := h.Social.Block(ctx, ownerAcct, senderAcct); err != nil {
+						h.log().Error("block sender failed", "xuid", hex16(ownerXUID), "id", msgID, "err", err)
+						return nil, deny(503, "social service unavailable")
+					}
+					h.log().Info("blocked sender from deleted message", "xuid", hex16(ownerXUID), "id", msgID)
+				}
+			}
+		}
+		if _, err := h.Store.Delete(ownerXUID, msgID, now); err != nil {
+			return nil, err
 		}
 		return hr(0), nil
 	case typ == 0x11 && len(f) >= 0x2E: // 0x50A send
@@ -208,7 +231,8 @@ func (h *Handler) serve(ctx context.Context, body []byte, usersHeader string) ([
 		}
 		return h.send(ctx, f, users[le.Uint64(f)], now)
 	}
-	// ponytail: 0x50B (revoke sent messages) has no known msg_type or fields; unsupported until probed.
+	// XAM 17559 has no builder for 0x50B (revoke sent messages): its msg_type and field
+	// semantics live only in absent Guide/title modules, so it stays unsupported until captured.
 	return nil, deny(400, "unsupported message request")
 }
 
@@ -292,19 +316,200 @@ func record(m *Msg) []byte {
 	return b
 }
 
-// Internal serves GET /internal/v1/unread?xuid=<16 hex> -> {"unread":N} for x360-xpnfront.
+const defaultDeliverExpire = 60 // minutes, used when internal deliver omits expire
+
+type deliverReq struct {
+	Sender        string   `json:"sender"`
+	SenderAccount string   `json:"sender_account,omitempty"`
+	Recipients    []string `json:"recipients"`
+	Context       uint64   `json:"context,omitempty"`
+	Flags         uint32   `json:"flags,omitempty"`
+	Title         uint32   `json:"title,omitempty"`
+	Expire        uint16   `json:"expire,omitempty"`
+	Type          uint8    `json:"type"`
+	Props         []byte   `json:"props,omitempty"`
+}
+
+type revokeReq struct {
+	Sender     string   `json:"sender"`
+	Recipients []string `json:"recipients"`
+	Type       uint8    `json:"type"`
+	Context    uint64   `json:"context,omitempty"`
+}
+
+func parseOnlineXUID(s string) (uint64, bool) {
+	if len(s) != 16 {
+		return 0, false
+	}
+	x, err := strconv.ParseUint(s, 16, 64)
+	if err != nil || x>>48 != 9 {
+		return 0, false
+	}
+	return x, true
+}
+
+// Internal serves the internal API for x360-xpnfront (authenticated by X-Internal-Key):
+//   - GET  /internal/v1/unread?xuid=<16 hex> -> {"unread":N}
+//   - POST /internal/v1/deliver              -> {"delivered":N}
+//   - POST /internal/v1/revoke               -> {"revoked":N}
 func (h *Handler) Internal(key string) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if subtle.ConstantTimeCompare([]byte(r.Header.Get("X-Internal-Key")), []byte(key)) != 1 {
 			http.Error(w, "forbidden", http.StatusForbidden)
 			return
 		}
-		x := r.URL.Query().Get("xuid")
-		xuid, err := strconv.ParseUint(x, 16, 64)
-		if r.URL.Path != "/internal/v1/unread" || r.Method != http.MethodGet || len(x) != 16 || err != nil {
+		switch {
+		case r.URL.Path == "/internal/v1/unread" && r.Method == http.MethodGet:
+			x := r.URL.Query().Get("xuid")
+			xuid, err := strconv.ParseUint(x, 16, 64)
+			if len(x) != 16 || err != nil {
+				http.Error(w, "bad request", http.StatusBadRequest)
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			fmt.Fprintf(w, `{"unread":%d}`, h.Store.Unread(xuid, h.now()))
+		case r.URL.Path == "/internal/v1/deliver" && r.Method == http.MethodPost:
+			h.internalDeliver(w, r)
+		case r.URL.Path == "/internal/v1/revoke" && r.Method == http.MethodPost:
+			h.internalRevoke(w, r)
+		default:
+			http.Error(w, "bad request", http.StatusBadRequest)
+		}
+	})
+}
+
+func (h *Handler) internalDeliver(w http.ResponseWriter, r *http.Request) {
+	var req deliverReq
+	if err := json.NewDecoder(io.LimitReader(r.Body, maxBody)).Decode(&req); err != nil {
+		http.Error(w, "bad request", http.StatusBadRequest)
+		return
+	}
+	sender, ok := parseOnlineXUID(req.Sender)
+	if !ok || len(req.Recipients) < 1 || len(req.Recipients) > maxRecipients {
+		http.Error(w, "bad request", http.StatusBadRequest)
+		return
+	}
+	recipients := make([]uint64, len(req.Recipients))
+	for i, s := range req.Recipients {
+		x, ok := parseOnlineXUID(s)
+		if !ok {
 			http.Error(w, "bad request", http.StatusBadRequest)
 			return
 		}
-		fmt.Fprintf(w, `{"unread":%d}`, h.Store.Unread(xuid, h.now()))
-	})
+		recipients[i] = x
+	}
+	expire := req.Expire
+	if expire == 0 {
+		expire = defaultDeliverExpire
+	}
+	if expire > maxExpire {
+		http.Error(w, "bad request", http.StatusBadRequest)
+		return
+	}
+	var subj string
+	if len(req.Props) > 0 {
+		if len(req.Props) < 4 || len(req.Props) > maxProps {
+			http.Error(w, "bad request", http.StatusBadRequest)
+			return
+		}
+		np := int(binary.LittleEndian.Uint16(req.Props))
+		nb := int(binary.LittleEndian.Uint16(req.Props[2:]))
+		if len(req.Props) != 4+4*np+nb {
+			http.Error(w, "bad request", http.StatusBadRequest)
+			return
+		}
+		subj = subject(req.Props, np)
+	}
+	acct := req.SenderAccount
+	if acct == "" {
+		a, found, err := h.IDs.AccountByXUID(r.Context(), sender)
+		if err != nil {
+			http.Error(w, "service unavailable", http.StatusServiceUnavailable)
+			return
+		}
+		if !found {
+			http.Error(w, "unknown sender", http.StatusNotFound)
+			return
+		}
+		acct = a
+	}
+	_, tag, err := h.IDs.Identity(r.Context(), acct)
+	if err != nil {
+		http.Error(w, "service unavailable", http.StatusServiceUnavailable)
+		return
+	}
+	title := req.Title
+	if title == 0 {
+		title = titleDash
+	}
+	now := h.now()
+	m := Msg{
+		Sender:  sender,
+		Context: req.Context,
+		Sent:    now,
+		Flags:   req.Flags &^ FlagRead,
+		Title:   title,
+		Expire:  expire,
+		Type:    req.Type,
+		Tag:     tag,
+		Subject: subj,
+		Props:   append([]byte(nil), req.Props...),
+	}
+	delivered := 0
+	for _, to := range recipients {
+		_, found, err := h.IDs.AccountByXUID(r.Context(), to)
+		if err != nil {
+			http.Error(w, "service unavailable", http.StatusServiceUnavailable)
+			return
+		}
+		if !found {
+			continue
+		}
+		added, err := h.Store.Add(to, m, now)
+		if err != nil {
+			http.Error(w, "service unavailable", http.StatusServiceUnavailable)
+			return
+		}
+		if added {
+			delivered++
+		}
+	}
+	h.log().Info("internal message delivered", "from", hex16(sender), "recipients", len(recipients), "delivered", delivered, "type", m.Type)
+	w.Header().Set("Content-Type", "application/json")
+	fmt.Fprintf(w, `{"delivered":%d}`, delivered)
+}
+
+func (h *Handler) internalRevoke(w http.ResponseWriter, r *http.Request) {
+	var req revokeReq
+	if err := json.NewDecoder(io.LimitReader(r.Body, maxBody)).Decode(&req); err != nil {
+		http.Error(w, "bad request", http.StatusBadRequest)
+		return
+	}
+	sender, ok := parseOnlineXUID(req.Sender)
+	if !ok || len(req.Recipients) < 1 || len(req.Recipients) > maxRecipients {
+		http.Error(w, "bad request", http.StatusBadRequest)
+		return
+	}
+	recipients := make([]uint64, len(req.Recipients))
+	for i, s := range req.Recipients {
+		x, ok := parseOnlineXUID(s)
+		if !ok {
+			http.Error(w, "bad request", http.StatusBadRequest)
+			return
+		}
+		recipients[i] = x
+	}
+	now := h.now()
+	revoked := 0
+	for _, to := range recipients {
+		n, err := h.Store.Revoke(to, sender, req.Type, req.Context, now)
+		if err != nil {
+			http.Error(w, "service unavailable", http.StatusServiceUnavailable)
+			return
+		}
+		revoked += n
+	}
+	h.log().Info("internal message revoked", "from", hex16(sender), "recipients", len(recipients), "revoked", revoked, "type", req.Type)
+	w.Header().Set("Content-Type", "application/json")
+	fmt.Fprintf(w, `{"revoked":%d}`, revoked)
 }

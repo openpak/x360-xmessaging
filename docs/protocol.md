@@ -20,12 +20,21 @@ gamertag, 19 UTF-16 characters of the text property 0x06C4. Properties are store
 messages per inbox (oldest dropped), expired messages (sent + expire minutes) vanish, expire 0 is not stored,
 properties at most 4092 bytes. Unknown message: HRESULT 0x80155A04 (inferred); 0x503 without properties:
 0x80155A05. A recipient with no account gets 0x80004005 in the send reply; the others still receive it. The
-stored gamertag is the sender's, from x360-xuacs, not the one in the request. 0x50B is not implemented (400).
-Blocking the sender on delete is only logged: the account core has no write API for blocks.
+stored gamertag is the sender's, from x360-xuacs, not the one in the request. `0x505` delete with
+`block_sender != 0` resolves the sender's account through x360-xuacs and calls the account core's `Social.Block`
+before deleting the message (when `X360_XMESSAGING_ACCOUNT_CORE_URL` is configured). `0x50B` (revoke sent
+messages) has no builder in stock XAM 17559 (its `msg_type` and field semantics live only in absent Guide/title
+modules), so it remains unsupported (400) until captured.
 
 ## Internal API (port 10118)
 
-`GET /internal/v1/unread?xuid=<16 hex>` with header `X-Internal-Key: $X360_XMESSAGING_INTERNAL_KEY` returns
-`{"unread":N}` (live messages without `FlagRead`). 403 for a wrong key, 400 for a malformed XUID. The listener
-only starts when the key is set. x360-xpnfront should answer the presence-alive reply with HRESULT 0x001512F0
-for a user whose count rose.
+Authenticated with `X-Internal-Key: $X360_XMESSAGING_INTERNAL_KEY` (403 for a wrong key, 400 for malformed input).
+The listener only starts when the key is set.
+
+- `GET /internal/v1/unread?xuid=<16 hex>` returns `{"unread":N}` (live messages without `FlagRead`). x360-xpnfront
+  answers the presence-alive reply with HRESULT `0x001512F0` when `N > 0`.
+- `POST /internal/v1/deliver` accepts JSON `{sender, sender_account?, recipients[], context?, flags?, title?, expire?, type, props?}`
+  (1..100 recipients, default expire 60 min, authoritative sender gamertag from x360-xuacs) and returns `{"delivered":N}`.
+  Used by x360-xpnfront to deliver game invites (`type: 3`) into recipients' inboxes.
+- `POST /internal/v1/revoke` accepts JSON `{sender, recipients[], type, context?}` and removes matching messages from
+  each recipient's inbox, returning `{"revoked":N}`. Used by x360-xpnfront when an invite is answered (`0x581`).

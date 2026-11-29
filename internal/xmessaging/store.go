@@ -192,6 +192,20 @@ func (s *Store) Update(xuid uint64, id uint32, now uint32, f func(*Msg)) (Msg, b
 	return Msg{}, false, nil
 }
 
+// Get returns live message id without removing it; false when it does not exist.
+func (s *Store) Get(xuid uint64, id uint32, now uint32) (Msg, bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if b := s.box(xuid, now); b != nil {
+		for i := range b.Msgs {
+			if b.Msgs[i].ID == id {
+				return b.Msgs[i], true
+			}
+		}
+	}
+	return Msg{}, false
+}
+
 // Delete removes message id; false when it does not exist.
 func (s *Store) Delete(xuid uint64, id uint32, now uint32) (bool, error) {
 	s.mu.Lock()
@@ -205,6 +219,31 @@ func (s *Store) Delete(xuid uint64, id uint32, now uint32) (bool, error) {
 		}
 	}
 	return false, nil
+}
+
+// Revoke removes live messages in xuid's inbox matching sender, msgType and
+// (when msgCtx != 0) context. Returns the number of messages removed.
+func (s *Store) Revoke(xuid, sender uint64, msgType uint8, msgCtx uint64, now uint32) (int, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	b := s.box(xuid, now)
+	if b == nil {
+		return 0, nil
+	}
+	removed := 0
+	keep := b.Msgs[:0]
+	for _, m := range b.Msgs {
+		if m.Sender == sender && m.Type == msgType && (msgCtx == 0 || m.Context == msgCtx) {
+			removed++
+			continue
+		}
+		keep = append(keep, m)
+	}
+	b.Msgs = keep
+	if removed == 0 {
+		return 0, nil
+	}
+	return removed, s.saveBoxLocked(key(xuid))
 }
 
 // Unread counts live messages without the read flag.

@@ -11,6 +11,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/openpak/x360-common/accountcore"
 	"github.com/openpak/x360-common/erase"
 	"github.com/openpak/x360-common/httplog"
 	"github.com/openpak/x360-common/wire"
@@ -44,6 +45,14 @@ func main() {
 	}
 	ids := &xuacsapi.Client{URL: os.Getenv("X360_XUACS_INTERNAL_URL"), Key: os.Getenv("X360_XUACS_INTERNAL_KEY")}
 	h := &xmessaging.Handler{Store: store, Log: log, IDs: ids}
+	if u := os.Getenv("X360_XMESSAGING_ACCOUNT_CORE_URL"); u != "" {
+		core, err := accountcore.New(u, os.Getenv("X360_XMESSAGING_ACCOUNT_CORE_TOKEN"), nil)
+		if err != nil {
+			log.Error("account core (X360_XMESSAGING_ACCOUNT_CORE_URL, _TOKEN)", "err", err)
+			os.Exit(2)
+		}
+		h.Social = core
+	}
 
 	srvs := []*http.Server{{Addr: env("X360_XMESSAGING_ADDR", ":10018"), Handler: httplog.Wrap(wire.Guard(os.Getenv("X360_GATEWAY_KEY"), h)), ReadHeaderTimeout: 10 * time.Second}}
 	if k := os.Getenv("X360_XMESSAGING_INTERNAL_KEY"); k != "" {

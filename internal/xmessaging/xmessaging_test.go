@@ -3,8 +3,10 @@ package xmessaging
 import (
 	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/binary"
 	"encoding/hex"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -22,9 +24,34 @@ const (
 
 type ids struct{}
 
-func (ids) Identity(_ context.Context, a string) (uint64, string, error) { return alice, "Friend", nil }
+func (ids) Identity(_ context.Context, a string) (uint64, string, error) {
+	if a == "acct-bob" {
+		return bob, "Bob", nil
+	}
+	return alice, "Friend", nil
+}
 func (ids) AccountByXUID(_ context.Context, x uint64) (string, bool, error) {
-	return "acct", x == alice || x == bob, nil
+	switch x {
+	case alice:
+		return "acct-alice", true, nil
+	case bob:
+		return "acct-bob", true, nil
+	default:
+		return "", false, nil
+	}
+}
+
+type fakeSocial struct {
+	blocks [][2]string
+	err    error
+}
+
+func (f *fakeSocial) Block(_ context.Context, blocker, blocked string) error {
+	if f.err != nil {
+		return f.err
+	}
+	f.blocks = append(f.blocks, [2]string{blocker, blocked})
+	return nil
 }
 
 func newH(t *testing.T) *Handler {
@@ -199,5 +226,113 @@ func TestEraseDeletesInboxAndBlanksSent(t *testing.T) {
 		if m.Tag == "Carol" && m.Sender == 0 {
 			t.Fatal("other sender blanked")
 		}
+	}
+}
+
+func TestDeleteBlockSender(t *testing.T) {
+	soc := &fakeSocial{}
+	h := newH(t)
+	h.Social = soc
+	h.Store.Add(bob, Msg{Sender: alice, Sent: h.now(), Expire: 60, Type: 8, Tag: "Friend"}, h.now())
+
+	// Social outage answers 503 and preserves the message in the inbox.
+	soc.err = errors.New("core down")
+	r := httptest.NewRequest("POST", Path, bytes.NewReader(req(0x10, u(bob, 1, 1))))
+	r.Header.Set(wire.UsersHeader, hex16(bob)+":acct-bob")
+	w := httptest.NewRecorder()
+	h.ServeHTTP(w, r)
+	if w.Code != http.StatusServiceUnavailable {
+		t.Fatalf("status %d, want 503", w.Code)
+	}
+	if len(h.Store.List(bob, h.now())) != 1 {
+		t.Fatal("message deleted despite block failure")
+	}
+
+	// Once core recovers, delete blocks alice and removes the message.
+	soc.err = nil
+	r2 := httptest.NewRequest("POST", Path, bytes.NewReader(req(0x10, u(bob, 1, 1))))
+	r2.Header.Set(wire.UsersHeader, hex16(bob)+":acct-bob")
+	w2 := httptest.NewRecorder()
+	h.ServeHTTP(w2, r2)
+	if w2.Code != http.StatusOK || !bytes.Equal(w2.Body.Bytes(), mustHex(hdrZ+"00000000")) {
+		t.Fatalf("delete+block %d %x", w2.Code, w2.Body.Bytes())
+	}
+	if len(soc.blocks) != 1 || soc.blocks[0] != [2]string{"acct-bob", "acct-alice"} {
+		t.Fatalf("blocks %+v", soc.blocks)
+	}
+	if len(h.Store.List(bob, h.now())) != 0 {
+		t.Fatal("message still present")
+	}
+
+	// Self-sent and anonymised (Sender == 0) messages skip Social.Block on delete.
+	h.Store.Add(bob, Msg{Sender: bob, Sent: h.now(), Expire: 60, Type: 8}, h.now())
+	h.Store.Add(bob, Msg{Sender: 0, Sent: h.now(), Expire: 60, Type: 8}, h.now())
+	for _, id := range []uint64{2, 3} {
+		call(t, h, bob, req(0x10, u(bob, id, 1)))
+	}
+	if len(soc.blocks) != 1 {
+		t.Fatalf("unexpected extra blocks: %+v", soc.blocks)
+	}
+}
+
+func TestInternalDeliverAndRevoke(t *testing.T) {
+	h := newH(t)
+	ts := h.Internal("secret")
+
+	// XAM Type-3 invite property table: 1 prop (0x0581 = 8-byte XNKID) + 8-byte blob.
+	props := mustHex("0100 0800 81050000 0102030405060708")
+	body := `{"sender":"` + hex16(alice) + `","sender_account":"acct-alice","recipients":["` + hex16(bob) + `","00090000000000ff"],"context":578437695752307201,"type":3,"props":"` + base64.StdEncoding.EncodeToString(props) + `"}`
+
+	// Wrong key -> 403.
+	r := httptest.NewRequest(http.MethodPost, "/internal/v1/deliver", strings.NewReader(body))
+	r.Header.Set("X-Internal-Key", "wrong")
+	w := httptest.NewRecorder()
+	ts.ServeHTTP(w, r)
+	if w.Code != http.StatusForbidden {
+		t.Fatalf("wrong key: %d", w.Code)
+	}
+
+	// Deliver to bob (unknown 00ff skipped -> delivered:1).
+	r = httptest.NewRequest(http.MethodPost, "/internal/v1/deliver", strings.NewReader(body))
+	r.Header.Set("X-Internal-Key", "secret")
+	w = httptest.NewRecorder()
+	ts.ServeHTTP(w, r)
+	if w.Code != http.StatusOK || w.Body.String() != `{"delivered":1}` {
+		t.Fatalf("deliver: %d %s", w.Code, w.Body.String())
+	}
+	msgs := h.Store.List(bob, h.now())
+	if len(msgs) != 1 || msgs[0].Type != 3 || msgs[0].Tag != "Friend" || msgs[0].Context != 578437695752307201 || !bytes.Equal(msgs[0].Props, props) {
+		t.Fatalf("stored invite: %+v", msgs)
+	}
+	if h.Store.Unread(bob, h.now()) != 1 {
+		t.Fatal("invite not counted unread")
+	}
+
+	// Deliver a second invite with a different context, plus a personal message (type 8).
+	h.Store.Add(bob, Msg{Sender: alice, Context: 99, Sent: h.now(), Expire: 60, Type: 3, Tag: "Friend"}, h.now())
+	h.Store.Add(bob, Msg{Sender: alice, Context: 578437695752307201, Sent: h.now(), Expire: 60, Type: 8, Tag: "Friend"}, h.now())
+
+	// Revoke only the first invite (type 3, matching context).
+	rev := `{"sender":"` + hex16(alice) + `","recipients":["` + hex16(bob) + `"],"type":3,"context":578437695752307201}`
+	r = httptest.NewRequest(http.MethodPost, "/internal/v1/revoke", strings.NewReader(rev))
+	r.Header.Set("X-Internal-Key", "secret")
+	w = httptest.NewRecorder()
+	ts.ServeHTTP(w, r)
+	if w.Code != http.StatusOK || w.Body.String() != `{"revoked":1}` {
+		t.Fatalf("revoke: %d %s", w.Code, w.Body.String())
+	}
+	remaining := h.Store.List(bob, h.now())
+	if len(remaining) != 2 {
+		t.Fatalf("remaining after revoke: %+v", remaining)
+	}
+
+	// Bad props rejected with 400.
+	badBody := `{"sender":"` + hex16(alice) + `","recipients":["` + hex16(bob) + `"],"type":3,"props":"` + base64.StdEncoding.EncodeToString([]byte{1, 0}) + `"}`
+	r = httptest.NewRequest(http.MethodPost, "/internal/v1/deliver", strings.NewReader(badBody))
+	r.Header.Set("X-Internal-Key", "secret")
+	w = httptest.NewRecorder()
+	ts.ServeHTTP(w, r)
+	if w.Code != http.StatusBadRequest {
+		t.Fatalf("bad props: %d", w.Code)
 	}
 }
