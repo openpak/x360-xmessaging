@@ -18,6 +18,7 @@ import (
 	"time"
 	"unicode/utf16"
 
+	"github.com/openpak/x360-common/accountcore"
 	"github.com/openpak/x360-common/wire"
 )
 
@@ -214,6 +215,9 @@ func (h *Handler) serve(ctx context.Context, body []byte, usersHeader string) ([
 				ownerAcct := users[ownerXUID]
 				if found && senderAcct != "" && senderAcct != ownerAcct {
 					if err := h.Social.Block(ctx, ownerAcct, senderAcct); err != nil {
+						if accountcore.IsPermissionDenied(err) {
+							return nil, deny(403, "official account cannot be blocked")
+						}
 						h.log().Error("block sender failed", "xuid", hex16(ownerXUID), "id", msgID, "err", err)
 						return nil, deny(503, "social service unavailable")
 					}
